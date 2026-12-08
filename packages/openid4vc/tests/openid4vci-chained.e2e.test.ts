@@ -16,7 +16,11 @@ import { InMemoryWalletModule } from '../../../tests/InMemoryWalletModule'
 import { setupNockToExpress } from '../../../tests/nockToExpress'
 import { TenantsModule } from '../../tenants/src'
 import { TenantSessionCoordinator } from '../../tenants/src/context/TenantSessionCoordinator'
-import type { OpenId4VcIssuerModuleConfigOptions, OpenId4VciCredentialRequestToCredentialMapper } from '../src'
+import type {
+  OpenId4VcDpopRequirement,
+  OpenId4VcIssuerModuleConfigOptions,
+  OpenId4VciCredentialRequestToCredentialMapper,
+} from '../src'
 import { OpenId4VcIssuanceSessionState, OpenId4VcModule } from '../src'
 import type { OpenId4VciCredentialBindingResolver } from '../src/openid4vc-holder'
 import { OpenId4VcIssuerModuleConfig } from '../src/openid4vc-issuer/OpenId4VcIssuerModuleConfig'
@@ -1086,7 +1090,58 @@ describe('OpenId4Vc (Chained Authorization)', () => {
     await issuerTenant.endSession()
   })
 
-  it('responds with 201 Created to a successful pushed authorization request', async () => {
+  const pushedAuthorizationRequestDpopTestCases: Array<{
+    name: string
+    issuerConfig: Pick<OpenId4VcIssuerModuleConfigOptions, 'dpopRequired'>
+    authorization?: { requireDpop: OpenId4VcDpopRequirement }
+    dpopJkt?: string
+    dpopHeaders?: Record<string, string>
+    expectedDpop?: { dpopJkt?: string; required: OpenId4VcDpopRequirement }
+    expectedStatus: number
+  }> = [
+    {
+      name: 'when DPoP is required only at the token endpoint',
+      issuerConfig: { dpopRequired: 'atTokenEndpoint' },
+      expectedDpop: undefined,
+      expectedStatus: 201,
+    },
+    {
+      name: 'when the issuance session requires DPoP only at the token endpoint',
+      issuerConfig: { dpopRequired: true },
+      authorization: { requireDpop: 'atTokenEndpoint' },
+      expectedDpop: { required: 'atTokenEndpoint' },
+      expectedStatus: 201,
+    },
+    {
+      name: 'with a supplied DPoP key thumbprint',
+      issuerConfig: { dpopRequired: 'atTokenEndpoint' },
+      dpopJkt: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+      expectedDpop: { dpopJkt: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', required: true },
+      expectedStatus: 201,
+    },
+    {
+      name: 'by default without an early DPoP binding',
+      issuerConfig: {},
+      expectedDpop: undefined,
+      expectedStatus: 201,
+    },
+    {
+      name: 'when DPoP is required during authorization',
+      issuerConfig: { dpopRequired: true },
+      expectedDpop: undefined,
+      expectedStatus: 400,
+    },
+    {
+      name: 'with an invalid optional DPoP proof',
+      issuerConfig: { dpopRequired: 'atTokenEndpoint' },
+      dpopHeaders: { DPoP: 'invalid' },
+      expectedDpop: undefined,
+      expectedStatus: 400,
+    },
+  ]
+
+  it.each(pushedAuthorizationRequestDpopTestCases)('handles pushed authorization requests $name', async (options) => {
+    const { issuerConfig, authorization, dpopJkt, dpopHeaders, expectedDpop, expectedStatus } = options
     issuer = (await createAgentFromModules(
       {
         inMemory: new InMemoryWalletModule(),
@@ -1095,6 +1150,7 @@ describe('OpenId4Vc (Chained Authorization)', () => {
           issuer: {
             baseUrl: issuanceBaseUrl,
             credentialRequestToCredentialMapper,
+            ...issuerConfig,
           },
         }),
         tenants: new TenantsModule(),
@@ -1142,11 +1198,12 @@ describe('OpenId4Vc (Chained Authorization)', () => {
       authorizationCodeFlowConfig: {
         authorizationServerUrl: 'http://localhost:4747',
       },
+      authorization,
     })
 
     const response = await fetch(`${issuanceBaseUrl}/${openIdIssuerTenant.issuerId}/par`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...dpopHeaders },
       body: JSON.stringify({
         client_id: 'wallet',
         response_type: 'code',
@@ -1156,15 +1213,22 @@ describe('OpenId4Vc (Chained Authorization)', () => {
         issuer_state: issuanceSession.authorization?.issuerState,
         code_challenge: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
         code_challenge_method: 'S256',
-        dpop_jkt: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+        dpop_jkt: dpopJkt,
       }),
     })
 
-    expect(response.status).toBe(201)
-    expect(await response.json()).toMatchObject({
-      request_uri: expect.any(String),
-      expires_in: expect.any(Number),
-    })
+    expect(response.status).toBe(expectedStatus)
+    if (expectedStatus === 201) {
+      expect(await response.json()).toMatchObject({
+        request_uri: expect.any(String),
+        expires_in: expect.any(Number),
+      })
+      expect(await issuerTenant.openid4vc.issuer.getIssuanceSessionById(issuanceSession.id)).toMatchObject({
+        dpop: expectedDpop,
+      })
+    } else {
+      expect(await response.json()).toMatchObject({ error: 'invalid_dpop_proof' })
+    }
 
     clearIdpNock()
 
@@ -1882,7 +1946,7 @@ describe('OpenId4Vc (Chained Authorization)', () => {
         }
       )
 
-      it('does not create a key after a PAR without DPoP support', async () => {
+      it('does not use DPoP after a PAR without DPoP support', async () => {
         upstreamMetadata.dpop_signing_alg_values_supported = undefined
         const issuanceSession = await startAuthorization()
         expect(issuanceSession.chainedIdentity?.externalDpop).toBeUndefined()
@@ -1894,14 +1958,32 @@ describe('OpenId4Vc (Chained Authorization)', () => {
             chainedAuthorizationServerConfig: createDpopConfig(),
             authorizationServerMetadata: upstreamAuthorizationServerMetadata,
           })
-        ).rejects.toThrow('Chained DPoP key was not initialized during the authorization request.')
+        ).resolves.toEqual({})
+        expect(createKey).not.toHaveBeenCalled()
+      })
+
+      it('does not use DPoP for a session when the callback disallows it', async () => {
+        dpopAgent.agent.context.resolve(OpenId4VcIssuerModuleConfig).getChainedAuthorizationRequestParameters =
+          async () => ({ scopes: ['UniversityDegreeCredential'], dpopPolicy: 'disallowed' })
+        const createKey = vi.spyOn(dpopAgent.agent.kms, 'createKeyForSignatureAlgorithm')
+
+        const issuanceSession = await startAuthorization()
+
+        expect(issuanceSession.chainedIdentity?.externalDpop).toBeUndefined()
+        await expect(
+          issuerService.getChainedDpopOptions(dpopAgent.agent.context, {
+            issuanceSession,
+            chainedAuthorizationServerConfig: createDpopConfig(),
+            authorizationServerMetadata: upstreamAuthorizationServerMetadata,
+          })
+        ).resolves.toEqual({})
         expect(createKey).not.toHaveBeenCalled()
       })
 
       it('deletes the generated key if storing it on the session fails', async () => {
         const issuanceSession = await createSession()
         const repository = dpopAgent.agent.context.resolve(OpenId4VcIssuanceSessionRepository)
-        vi.spyOn(repository, 'update').mockRejectedValueOnce(new Error('Session update failed'))
+        vi.spyOn(repository, 'updateByIdWithLock').mockRejectedValueOnce(new Error('Session update failed'))
         const createKey = vi.spyOn(dpopAgent.agent.kms, 'createKeyForSignatureAlgorithm')
         const deleteKey = vi.spyOn(dpopAgent.agent.kms, 'deleteKey')
 
@@ -1929,7 +2011,7 @@ describe('OpenId4Vc (Chained Authorization)', () => {
         })
         const issuanceSession = await createSession()
         const repository = dpopAgent.agent.context.resolve(OpenId4VcIssuanceSessionRepository)
-        vi.spyOn(repository, 'update').mockRejectedValueOnce(new Error('Session update failed'))
+        vi.spyOn(repository, 'updateByIdWithLock').mockRejectedValueOnce(new Error('Session update failed'))
         const deleteKey = vi.spyOn(dpopAgent.agent.kms, 'deleteKey')
 
         const { response } = await pushAuthorizationRequest(issuanceSession)
@@ -1942,7 +2024,7 @@ describe('OpenId4Vc (Chained Authorization)', () => {
       it('logs a failed key cleanup and still fails the request', async () => {
         const issuanceSession = await createSession()
         const repository = dpopAgent.agent.context.resolve(OpenId4VcIssuanceSessionRepository)
-        vi.spyOn(repository, 'update').mockRejectedValueOnce(new Error('Session update failed'))
+        vi.spyOn(repository, 'updateByIdWithLock').mockRejectedValueOnce(new Error('Session update failed'))
         const cleanupError = new Error('Key deletion failed')
         vi.spyOn(dpopAgent.agent.kms, 'deleteKey').mockRejectedValueOnce(cleanupError)
         const logError = vi.spyOn(dpopAgent.agent.context.config.logger, 'error')
@@ -1951,7 +2033,7 @@ describe('OpenId4Vc (Chained Authorization)', () => {
 
         expect(response.ok).toBe(false)
         expect(logError).toHaveBeenCalledWith(
-          'Failed to delete DPoP key after storing it on the issuance session failed',
+          'Failed to delete DPoP key after the pushed authorization request failed',
           { keyId: expect.any(String), error: cleanupError }
         )
       })

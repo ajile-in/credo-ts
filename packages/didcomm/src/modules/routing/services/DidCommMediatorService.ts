@@ -62,13 +62,6 @@ import { DidCommMediationRecord } from '../repository/DidCommMediationRecord'
 import { DidCommMediationRepository } from '../repository/DidCommMediationRepository'
 import { DidCommMediatorRoutingRepository } from '../repository/DidCommMediatorRoutingRepository'
 
-// A CredoError, so storage services rethrow it from updateByIdWithLock without wrapping it
-class V2RoutingKeyAlreadyStoredError extends CredoError {
-  public constructor() {
-    super('Mediator routing record already has an X25519 routing key')
-  }
-}
-
 @injectable()
 export class DidCommMediatorService {
   private logger: Logger
@@ -224,7 +217,7 @@ export class DidCommMediatorService {
     }
 
     if (!mediationRecord) {
-      throw new RecordNotFoundError(`MediationRecord: no record found for forward message recipient`, {
+      throw new RecordNotFoundError(`No record found for forward recipient '${recipientDid}'`, {
         recordType: DidCommMediationRecord.type,
       })
     }
@@ -509,9 +502,13 @@ export class DidCommMediatorService {
       let result = KeylistUpdateResultV2.NoChange
       const canonicalRecipientDid = getDidPeer4ShortFormForEquivalence(update.recipientDid) ?? update.recipientDid
       if (update.action === KeylistUpdateActionV2.add) {
+        // A Coordinate Mediation 1.0 mediatee registers only Ed25519 keys, so `recipientKeys` cannot hold another key type
+        const didKeyPublicJwk = isDidKey(canonicalRecipientDid)
+          ? DidKey.fromDid(canonicalRecipientDid).publicJwk
+          : undefined
         const taken = await this.isRegisteredToAnotherMediatee(messageContext.agentContext, mediationRecord, {
           did: canonicalRecipientDid,
-          key: isDidKey(canonicalRecipientDid) ? didKeyToVerkey(canonicalRecipientDid) : undefined,
+          key: didKeyPublicJwk?.is(Kms.Ed25519PublicJwk) ? didKeyToVerkey(canonicalRecipientDid) : undefined,
         })
         if (taken) {
           result = KeylistUpdateResultV2.ClientError
@@ -675,16 +672,14 @@ export class DidCommMediatorService {
     const v2RoutingKey = await this.createV2RoutingKey(agentContext)
     try {
       await this.mediatorRoutingRepository.updateByIdWithLock(agentContext, routingRecord.id, async (record) => {
-        // Throwing skips the write, so a storage without a lock never writes an old copy of the record back
-        if (this.getV2RoutingKeys(record).length > 0) throw new V2RoutingKeyAlreadyStoredError()
+        // Skipping the write means a storage without a lock never writes an old copy of the record back
+        if (this.getV2RoutingKeys(record).length > 0) return false
         record.routingKeys = [...record.routingKeys, v2RoutingKey]
         return record
       })
     } catch (error) {
-      if (!(error instanceof V2RoutingKeyAlreadyStoredError)) {
-        await this.deleteUnusedRoutingKey(agentContext, v2RoutingKey)
-        throw error
-      }
+      await this.deleteUnusedRoutingKey(agentContext, v2RoutingKey)
+      throw error
     }
 
     // Without a lock another instance can still overwrite the record after this write
